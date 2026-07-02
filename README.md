@@ -1,0 +1,2 @@
+# Unison-Engine-FFmpeg-Wrapper
+这只是一个因为自己的引擎用的ffmpeg是带GPL编译所以弄出来的wrapper而已
