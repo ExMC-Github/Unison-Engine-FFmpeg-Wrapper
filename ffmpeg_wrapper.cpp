@@ -32,12 +32,14 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <timeapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 #include <process.h>
-#include <chrono>
 
 // FFmpeg headers
 extern "C" {
@@ -50,12 +52,25 @@ extern "C" {
 }
 
 // Constants
-#define CMD_PIPE_NAME "\\.\\pipe\\unison_ffmpeg_cmd"
-#define DATA_PIPE_NAME "\\.\\pipe\\unison_ffmpeg_data"
+#define CMD_PIPE_NAME "\\\\.\\pipe\\ffmpeg"
 #define SHMEM_NAME "unison_ffmpeg_frame"
 #define MAX_CMD_SIZE 4096
 #define MAX_PATH_SIZE 2048
-#define DEFAULT_SHMEM_SIZE (1920 * 1080 * 4 * 2)  // RGBA buffer x2 for safety
+
+// Shared memory header layout
+#define SHMEM_MAGIC 0x46464D50  // "FFMP"
+struct ShmemHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t frameIndex;
+    uint32_t frameSize;
+    uint32_t width;
+    uint32_t height;
+    double   timestamp;
+    // Frame data follows header (RGBA bytes)
+};
+#define SHMEM_HEADER_SIZE sizeof(ShmemHeader)
+#define DEFAULT_SHMEM_SIZE (SHMEM_HEADER_SIZE + 1920 * 1080 * 4 * 2)
 
 // Video state
 static AVFormatContext* formatCtx = nullptr;
@@ -65,6 +80,17 @@ static AVFrame* frame = nullptr;
 static AVFrame* frameRGB = nullptr;
 static AVPacket* packet = nullptr;
 static SwsContext* swsCtx = nullptr;
+static SwrContext* swrCtx = nullptr;
+
+// Audio playback (WASAPI)
+static IMMDeviceEnumerator* audioDevEnum = nullptr;
+static IMMDevice* audioDev = nullptr;
+static IAudioClient* audioClient = nullptr;
+static IAudioRenderClient* audioRender = nullptr;
+static HANDLE audioEvent = nullptr;
+static UINT32 audioBufferFrames = 0;
+static BYTE* audioSilence = nullptr;
+static bool audioInited = false;
 
 static int videoStreamIndex = -1;
 static int audioStreamIndex = -1;
@@ -119,17 +145,16 @@ static void send_error(const char* msg) {
     send_response(buf);
 }
 
-static void send_frame_ready(int size) {
-    char buf[128];
-    snprintf(buf, sizeof(buf), "FRAME_READY %d\n", size);
-    send_response(buf);
-}
-
 static void send_info() {
     char buf[256];
     snprintf(buf, sizeof(buf), "INFO %d %d %.3f\n", videoWidth, videoHeight, duration);
     send_response(buf);
 }
+
+// Forward declarations
+static bool init_wasapi_audio(int sampleRate, int channels, AVSampleFormat fmt);
+static void write_audio_data(unsigned char* data, int size);
+static void cleanup_audio();
 
 // ============================================================================
 // Video Functions
@@ -163,6 +188,12 @@ static bool init_shared_memory() {
         hMapFile = nullptr;
         return false;
     }
+    
+    // Initialize header
+    ShmemHeader* hdr = (ShmemHeader*)pSharedMem;
+    ZeroMemory(hdr, SHMEM_HEADER_SIZE);
+    hdr->magic = SHMEM_MAGIC;
+    hdr->version = 1;
     
     return true;
 }
@@ -251,8 +282,22 @@ static bool load_video(const char* filepath) {
     if (avcodec_open2(videoCodecCtx, codec, nullptr) < 0) {
         avcodec_free_context(&videoCodecCtx);
         avformat_close_input(&formatCtx);
-        send_error("Failed to open codec");
+        send_error("Failed to open video codec");
         return false;
+    }
+    
+    // Audio codec (if available)
+    if (audioStreamIndex >= 0) {
+        AVCodecParameters* audioPar = formatCtx->streams[audioStreamIndex]->codecpar;
+        const AVCodec* audioCodec = avcodec_find_decoder(audioPar->codec_id);
+        if (audioCodec) {
+            audioCodecCtx = avcodec_alloc_context3(audioCodec);
+            avcodec_parameters_to_context(audioCodecCtx, audioPar);
+            avcodec_open2(audioCodecCtx, audioCodec, nullptr);
+            init_wasapi_audio(audioCodecCtx->sample_rate, 
+                audioCodecCtx->ch_layout.nb_channels > 0 ? audioCodecCtx->ch_layout.nb_channels : 2,
+                audioCodecCtx->sample_fmt);
+        }
     }
     
     videoWidth = videoCodecCtx->width;
@@ -297,6 +342,104 @@ static bool load_video(const char* filepath) {
     return true;
 }
 
+// ============================================================================
+// WASAPI Audio
+// ============================================================================
+
+static bool init_wasapi_audio(int sampleRate, int channels, AVSampleFormat fmt) {
+    if (audioInited) return true;
+    
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator), (void**)&audioDevEnum);
+    if (FAILED(hr)) return false;
+    
+    hr = audioDevEnum->GetDefaultAudioEndpoint(eRender, eConsole, &audioDev);
+    if (FAILED(hr)) return false;
+    
+    hr = audioDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL,
+        nullptr, (void**)&audioClient);
+    if (FAILED(hr)) return false;
+    
+    WAVEFORMATEX wfx = {0};
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = channels;
+    wfx.nSamplesPerSec = sampleRate;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = channels * 2;
+    wfx.nAvgBytesPerSec = sampleRate * channels * 2;
+    wfx.cbSize = 0;
+    
+    REFERENCE_TIME hnsBufDuration = 10000000; // 1 second buffer
+    hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, hnsBufDuration, 0, &wfx, nullptr);
+    if (FAILED(hr)) return false;
+    
+    hr = audioClient->GetBufferSize(&audioBufferFrames);
+    if (FAILED(hr)) return false;
+    
+    hr = audioClient->GetService(__uuidof(IAudioRenderClient), (void**)&audioRender);
+    if (FAILED(hr)) return false;
+    
+    audioEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    hr = audioClient->SetEventHandle(audioEvent);
+    if (FAILED(hr)) return false;
+    
+    // Fill initial silence
+    BYTE* data;
+    hr = audioRender->GetBuffer(audioBufferFrames, &data);
+    if (SUCCEEDED(hr)) {
+        memset(data, 0, audioBufferFrames * wfx.nBlockAlign);
+        audioRender->ReleaseBuffer(audioBufferFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+    
+    audioClient->Start();
+    
+    audioInited = true;
+    return true;
+}
+
+static void write_audio_data(unsigned char* data, int size) {
+    if (!audioInited || !audioRender || size <= 0) return;
+    
+    WaitForSingleObject(audioEvent, 100);
+    
+    UINT32 padding;
+    audioClient->GetCurrentPadding(&padding);
+    UINT32 avail = audioBufferFrames - padding;
+    
+    // Each frame = 2 channels * 2 bytes = 4 bytes
+    int sampleSize = 4; // stereo 16-bit
+    UINT32 framesToWrite = size / sampleSize;
+    if (framesToWrite > avail) framesToWrite = avail;
+    if (framesToWrite == 0) return;
+    
+    int bytesToWrite = framesToWrite * sampleSize;
+    
+    BYTE* buf;
+    HRESULT hr = audioRender->GetBuffer(framesToWrite, &buf);
+    if (SUCCEEDED(hr)) {
+        memcpy(buf, data, bytesToWrite);
+        audioRender->ReleaseBuffer(framesToWrite, 0);
+    }
+}
+
+static void cleanup_audio() {
+    if (audioClient) {
+        audioClient->Stop();
+        audioClient->Release();
+        audioClient = nullptr;
+    }
+    if (audioRender) { audioRender->Release(); audioRender = nullptr; }
+    if (audioDev) { audioDev->Release(); audioDev = nullptr; }
+    if (audioDevEnum) { audioDevEnum->Release(); audioDevEnum = nullptr; }
+    if (audioEvent) { CloseHandle(audioEvent); audioEvent = nullptr; }
+    if (swrCtx) { swr_free(&swrCtx); swrCtx = nullptr; }
+    audioInited = false;
+}
+
 static bool decode_frame() {
     if (!loaded) return false;
     
@@ -305,6 +448,7 @@ static bool decode_frame() {
         if (looping) {
             av_seek_frame(formatCtx, videoStreamIndex, 0, AVSEEK_FLAG_BACKWARD);
             avcodec_flush_buffers(videoCodecCtx);
+            if (audioCodecCtx) avcodec_flush_buffers(audioCodecCtx);
             currentTime = 0.0;
             return decode_frame();
         }
@@ -312,9 +456,44 @@ static bool decode_frame() {
         return false;
     }
     
+    // Handle audio packets
+    if (packet->stream_index == audioStreamIndex && audioCodecCtx && audioInited) {
+        avcodec_send_packet(audioCodecCtx, packet);
+        AVFrame* aframe = av_frame_alloc();
+        while (avcodec_receive_frame(audioCodecCtx, aframe) >= 0) {
+            // Resample to stereo 16-bit if needed
+            if (!swrCtx) {
+                SwrContext* ctx;
+                swr_alloc_set_opts2(&ctx,
+                    &audioCodecCtx->ch_layout, AV_SAMPLE_FMT_S16, audioCodecCtx->sample_rate,
+                    &audioCodecCtx->ch_layout, audioCodecCtx->sample_fmt, audioCodecCtx->sample_rate,
+                    0, nullptr);
+                if (ctx) {
+                    swr_init(ctx);
+                    swrCtx = ctx;
+                }
+            }
+            if (swrCtx) {
+                int outSamples = swr_get_out_samples(swrCtx, aframe->nb_samples);
+                int outBufSize = outSamples * 4; // stereo 16-bit
+                unsigned char* outBuf = (unsigned char*)malloc(outBufSize);
+                int converted = swr_convert(swrCtx, &outBuf, outSamples,
+                    (const uint8_t**)aframe->data, aframe->nb_samples);
+                if (converted > 0) {
+                    write_audio_data(outBuf, converted * 4);
+                }
+                free(outBuf);
+            }
+        }
+        av_frame_free(&aframe);
+        av_packet_unref(packet);
+        return decode_frame(); // keep looking for video frame
+    }
+    
+    // Not a video packet? Skip
     if (packet->stream_index != videoStreamIndex) {
         av_packet_unref(packet);
-        return decode_frame();  // Skip non-video packets
+        return decode_frame();
     }
     
     ret = avcodec_send_packet(videoCodecCtx, packet);
@@ -347,20 +526,16 @@ static bool get_frame() {
         return false;
     }
     
-    // Copy frame to shared memory
+    // Copy frame to shared memory with header
     if (pSharedMem && frameBuffer) {
-        // Header: [size(4)][width(4)][height(4)][timestamp(8)]
-        int* header = (int*)pSharedMem;
-        header[0] = frameBufferSize;
-        header[1] = videoWidth;
-        header[2] = videoHeight;
-        double* ts = (double*)(pSharedMem + 12);
-        ts[0] = currentTime;
+        ShmemHeader* hdr = (ShmemHeader*)pSharedMem;
+        hdr->frameSize = frameBufferSize;
+        hdr->width = videoWidth;
+        hdr->height = videoHeight;
+        hdr->timestamp = currentTime;
+        hdr->frameIndex++;
         
-        // Frame data
-        memcpy(pSharedMem + 20, frameBuffer, frameBufferSize);
-        
-        send_frame_ready(frameBufferSize + 20);
+        memcpy(pSharedMem + SHMEM_HEADER_SIZE, frameBuffer, frameBufferSize);
         return true;
     }
     
@@ -391,6 +566,8 @@ static void close_video() {
         CloseHandle(hPlayThread);
         hPlayThread = nullptr;
     }
+    
+    cleanup_audio();
     
     if (swsCtx) sws_freeContext(swsCtx);
     if (frameBuffer) delete[] frameBuffer;
@@ -427,50 +604,53 @@ static void close_video() {
 // ============================================================================
 
 static unsigned __stdcall playback_thread(void* arg) {
-    double frameRate = av_q2d(formatCtx->streams[videoStreamIndex]->r_frame_rate);
-    double frameTime = 1.0 / frameRate;
+    timeBeginPeriod(1); // Set timer resolution to 1ms
     
-    auto lastTime = std::chrono::steady_clock::now();
+    double frameRate = av_q2d(formatCtx->streams[videoStreamIndex]->r_frame_rate);
+    if (frameRate <= 0.0) frameRate = 30.0;
+    double frameInterval = 1000.0 / frameRate; // ms
+    
+    LARGE_INTEGER freq, last, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&last);
     
     while (!stopPlayThread && playing) {
         if (paused) {
             Sleep(10);
+            QueryPerformanceCounter(&last);
             continue;
         }
         
-        auto now = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(now - lastTime).count();
+        QueryPerformanceCounter(&now);
+        double elapsedMs = (double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart;
         
-        if (elapsed < frameTime) {
-            Sleep(1);
+        if (elapsedMs < frameInterval) {
+            DWORD waitMs = (DWORD)(frameInterval - elapsedMs);
+            if (waitMs > 20) waitMs = 20;
+            if (waitMs < 1) waitMs = 1;
+            Sleep(waitMs);
             continue;
         }
         
-        lastTime = now;
+        last = now;
         
         if (decode_frame()) {
-            // Copy frame to shared memory
-            if (pSharedMem && frameBuffer) {
-                int* header = (int*)pSharedMem;
-                header[0] = frameBufferSize;
-                header[1] = videoWidth;
-                header[2] = videoHeight;
-                double* ts = (double*)(pSharedMem + 12);
-                ts[0] = currentTime;
-                memcpy(pSharedMem + 20, frameBuffer, frameBufferSize);
-                
-                // Signal frame ready
-                send_frame_ready(frameBufferSize + 20);
-            }
+            ShmemHeader* hdr = (ShmemHeader*)pSharedMem;
+            hdr->frameSize = frameBufferSize;
+            hdr->width = videoWidth;
+            hdr->height = videoHeight;
+            hdr->timestamp = currentTime;
+            InterlockedIncrement(&hdr->frameIndex);
+            memcpy(pSharedMem + SHMEM_HEADER_SIZE, frameBuffer, frameBufferSize);
         } else {
             if (!looping) {
                 playing = false;
-                send_ok("Playback finished");
                 break;
             }
         }
     }
     
+    timeEndPeriod(1);
     return 0;
 }
 
@@ -496,13 +676,12 @@ static void start_playback() {
     stopPlayThread = false;
     
     hPlayThread = (HANDLE)_beginthreadex(nullptr, 0, playback_thread, nullptr, 0, nullptr);
-    if (!hPlayThread) {
+    if (hPlayThread) {
+        send_ok("Playback started");
+    } else {
         playing = false;
-        send_error("Failed to create playback thread");
-        return;
+        send_error("Failed to start playback thread");
     }
-    
-    send_ok("Playback started");
 }
 
 static void pause_playback() {
@@ -574,9 +753,6 @@ static void process_command(const char* cmd) {
         double seconds = atof(arg);
         seek_video(seconds);
     }
-    else if (strcmp(command, "GET_FRAME") == 0) {
-        get_frame();
-    }
     else if (strcmp(command, "GET_INFO") == 0) {
         if (loaded) {
             send_info();
@@ -610,9 +786,12 @@ static void process_command(const char* cmd) {
 // ============================================================================
 
 static bool create_pipes() {
-    // Create command pipe (server side)
+    // Build pipe name at runtime to avoid compile-time escape issues
+    char pipeName[256];
+    snprintf(pipeName, sizeof(pipeName), "\\\\.\\pipe\\ffmpeg");
+    
     hCmdPipe = CreateNamedPipeA(
-        CMD_PIPE_NAME,
+        pipeName,
         PIPE_ACCESS_DUPLEX,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
         1,
@@ -639,32 +818,23 @@ static bool wait_for_client() {
 // ============================================================================
 
 int main(int argc, char* argv[]) {
-    printf("Unison FFmpeg Wrapper starting...\n");
-    
     // Initialize shared memory
     if (!init_shared_memory()) {
-        printf("Failed to initialize shared memory\n");
         return 1;
     }
     
     // Create pipes
     if (!create_pipes()) {
-        printf("Failed to create pipes\n");
         cleanup_shared_memory();
         return 1;
     }
     
-    printf("Waiting for client connection...\n");
-    
     // Wait for client (main engine)
     if (!wait_for_client()) {
-        printf("Failed to connect client\n");
         CloseHandle(hCmdPipe);
         cleanup_shared_memory();
         return 1;
     }
-    
-    printf("Client connected, ready to process commands\n");
     
     // Main loop: receive and process commands
     char cmdBuffer[MAX_CMD_SIZE];
@@ -677,8 +847,6 @@ int main(int argc, char* argv[]) {
                 process_command(cmdBuffer);
             }
         } else {
-            // Client disconnected
-            printf("Client disconnected\n");
             break;
         }
     }
