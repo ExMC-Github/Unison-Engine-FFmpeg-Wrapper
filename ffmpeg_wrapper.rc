@@ -1,0 +1,32 @@
+#include <windows.h>
+
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION     1,0,0,0
+ PRODUCTVERSION  1,0,0,0
+ FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+ FILEFLAGS       0
+ FILEOS          VOS_NT_WINDOWS32
+ FILETYPE        VFT_APP
+ FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080904E4"
+        BEGIN
+            VALUE "CompanyName",      "ExRFy"
+            VALUE "FileDescription",  "Unison Engine: FFmpeg Wrapper"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "ffmpeg"
+            VALUE "LegalCopyright",   "Copyright (C) ExRFy 2026"
+            VALUE "OriginalFilename", "ffmpeg.exe"
+            VALUE "ProductName",      "Unison Engine"
+            VALUE "ProductVersion",   "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0809, 0x04E4
+    END
+END
